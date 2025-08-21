@@ -1,0 +1,235 @@
+
+import speech_recognition as sr
+import pyttsx3
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox
+import requests
+from datetime import datetime
+import pytz
+import queue
+
+
+class VoiceAssistant:
+    def _init_(self, root):
+        self.root = root
+        self.root.title("Voice Assistant")
+        self.root.geometry("800x600")
+        self.root.configure(bg="#1e1e2e")
+
+        # Speech engine
+        self.engine = pyttsx3.init()
+        voices = self.engine.getProperty('voices')
+        if voices:
+            self.engine.setProperty('voice', voices[0].id)
+
+        # Recognizer
+        self.recognizer = sr.Recognizer()
+        self.is_listening = False
+
+        # History
+        self.command_history = []
+
+        # Queue for thread-safe updates
+        self.queue = queue.Queue()
+        self.root.after(100, self.process_queue)
+
+        # Setup UI
+        self.setup_ui()
+
+    def setup_ui(self):
+        # Header
+        header = tk.Label(self.root, text="✨ Your Personal Voice Assistant ✨",
+                          font=("Helvetica", 18, "bold"), bg="#1e1e2e", fg="white")
+        header.pack(pady=20)
+
+        # Display Area
+        self.display_area = tk.Text(self.root, wrap="word", height=15, width=70,
+                                    bg="#2e2e3e", fg="white", font=("Helvetica", 12),
+                                    relief="flat", insertbackground="white")
+        self.display_area.pack(pady=10)
+        self.display_area.insert("end", "Assistant: Hello! How can I help you today?\n")
+        self.display_area.config(state="disabled")
+
+        # Control Buttons
+        button_frame = tk.Frame(self.root, bg="#1e1e2e")
+        button_frame.pack(pady=10)
+
+        self.listen_button = tk.Button(button_frame, text="🎤 Start Listening",
+                                       command=self.toggle_listening,
+                                       font=("Helvetica", 12), bg="#4e88e6",
+                                       fg="white", relief="flat", padx=20, pady=10)
+        self.listen_button.grid(row=0, column=0, padx=10)
+
+        self.clear_button = tk.Button(button_frame, text="🧹 Clear Chat",
+                                      command=self.clear_display,
+                                      font=("Helvetica", 12), bg="#e64e4e",
+                                      fg="white", relief="flat", padx=20, pady=10)
+        self.clear_button.grid(row=0, column=1, padx=10)
+
+        # Quick Actions
+        quick_frame = tk.LabelFrame(self.root, text="Quick Actions", bg="#1e1e2e", fg="white",
+                                    font=("Helvetica", 12, "bold"), relief="flat")
+        quick_frame.pack(pady=10)
+
+        tk.Button(quick_frame, text="Weather", command=lambda: self.queue.put(("You", "What's the weather in London?")),
+                  font=("Helvetica", 12), bg="#4e88e6", fg="white", relief="flat", padx=10, pady=5).grid(row=0, column=0, padx=5, pady=5)
+        tk.Button(quick_frame, text="Time", command=lambda: self.queue.put(("You", "What's the time in New York?")),
+                  font=("Helvetica", 12), bg="#4e88e6", fg="white", relief="flat", padx=10, pady=5).grid(row=0, column=1, padx=5, pady=5)
+
+        # History Panel
+        history_frame = tk.LabelFrame(self.root, text="Command History", bg="#1e1e2e", fg="white",
+                                      font=("Helvetica", 12, "bold"), relief="flat")
+        history_frame.pack(pady=10, fill="x")
+
+        self.history_tree = ttk.Treeview(history_frame, columns=("Command", "Response"), show="headings")
+        self.history_tree.heading("Command", text="Command")
+        self.history_tree.heading("Response", text="Response")
+        self.history_tree.pack(fill="x", padx=10, pady=5)
+
+        # Settings
+        settings_frame = tk.Frame(self.root, bg="#1e1e2e")
+        settings_frame.pack(side="bottom", pady=20)
+
+        self.quit_button = tk.Button(settings_frame, text="⚙ Exit",
+                                     command=self.root.quit,
+                                     font=("Helvetica", 12), bg="#777777",
+                                     fg="white", relief="flat", padx=20, pady=10)
+        self.quit_button.pack()
+
+    def toggle_listening(self):
+        self.is_listening = not self.is_listening
+        if self.is_listening:
+            self.listen_button.config(text="🛑 Stop Listening", bg="#e64e4e")
+            threading.Thread(target=self.listen, daemon=True).start()
+        else:
+            self.listen_button.config(text="🎤 Start Listening", bg="#4e88e6")
+
+    def listen(self):
+        while self.is_listening:
+            try:
+                with sr.Microphone() as source:
+                    self.queue.put(("Assistant", "Listening..."))
+                    self.recognizer.adjust_for_ambient_noise(source)
+                    audio = self.recognizer.listen(source, timeout=5, phrase_time_limit=8)
+
+                    command = self.recognizer.recognize_google(audio).lower()
+                    self.queue.put(("You", command))
+                    response = self.process_command(command)
+                    self.queue.put(("Assistant", response))
+            except sr.WaitTimeoutError:
+                self.queue.put(("Assistant", "Listening timeout. Please try again."))
+            except sr.UnknownValueError:
+                self.queue.put(("Assistant", "Sorry, I couldn't understand that."))
+            except sr.RequestError:
+                self.queue.put(("Assistant", "Network error. Please check your internet connection."))
+            except Exception as e:
+                self.queue.put(("Assistant", f"Error: {e}"))
+
+    def speak(self, text):
+        self.engine.say(text)
+        self.engine.runAndWait()
+
+    def process_command(self, command):
+        response = "I'm not sure how to help with that."
+
+        if "weather" in command:
+            try:
+                location = command.split("in")[-1].strip().title()
+                weather = self.get_weather_data(location)
+                response = f"The weather in {location} is {weather['description']} with a temperature of {weather['temperature']}°C."
+            except Exception:
+                response = f"Sorry, I couldn't get weather data for {location}."
+
+        elif "time" in command:
+            try:
+                city = command.split("in")[-1].strip().title()
+                tz = self.get_timezone(city)
+                city_time = datetime.now(tz).strftime("%I:%M %p")
+                response = f"The time in {city} is {city_time}."
+            except Exception:
+                response = f"Sorry, I couldn't get the time for {city}."
+
+        elif "hello" in command or "hi" in command:
+            response = "Hello! How are you doing today?"
+
+        elif "your name" in command:
+            response = "I am your personal voice assistant."
+
+        elif "stop" in command or "exit" in command:
+            response = "Goodbye!"
+            self.speak(response)
+            self.root.quit()
+
+        self.command_history.append((command, response))
+        if len(self.command_history) > 10:
+            self.command_history.pop(0)
+
+        threading.Thread(target=self.speak, args=(response,), daemon=True).start()
+        return response
+
+    def get_weather_data(self, location):
+        """Fetch real weather data using OpenWeatherMap API."""
+        API_KEY = "YOUR_API_KEY_HERE"  # 🔑 Replace with your OpenWeatherMap API key
+        BASE_URL = "http://api.openweathermap.org/data/2.5/weather"
+
+        params = {"q": location, "appid": API_KEY, "units": "metric"}
+        response = requests.get(BASE_URL, params=params, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+
+        if data.get("cod") != 200:
+            raise Exception(data.get("message", "Unknown error"))
+
+        weather = {
+            "temperature": data["main"]["temp"],
+            "description": data["weather"][0]["description"]
+        }
+        return weather
+
+    def get_timezone(self, city):
+        timezones = {
+            "New York": "America/New_York",
+            "London": "Europe/London",
+            "Paris": "Europe/Paris",
+            "Tokyo": "Asia/Tokyo",
+            "Sydney": "Australia/Sydney",
+            "Delhi": "Asia/Kolkata"
+        }
+        tz_name = timezones.get(city, "UTC")
+        return pytz.timezone(tz_name)
+
+    def process_queue(self):
+        try:
+            while True:
+                sender, message = self.queue.get_nowait()
+                self.display_message(sender, message)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.process_queue)
+
+    def display_message(self, sender, message):
+        self.display_area.config(state="normal")
+        self.display_area.insert("end", f"{sender}: {message}\n")
+        self.display_area.config(state="disabled")
+        self.display_area.see("end")
+
+        if sender == "You":
+            self.history_tree.insert("", "end", values=(message, ""))
+
+        elif sender == "Assistant" and self.command_history:
+            last_command, _ = self.command_history[-1]
+            self.history_tree.insert("", "end", values=(last_command, message))
+
+    def clear_display(self):
+        self.display_area.config(state="normal")
+        self.display_area.delete(1.0, "end")
+        self.display_area.config(state="disabled")
+        for item in self.history_tree.get_children():
+            self.history_tree.delete(item)
+
+
+if _name_ == "_main_":
+    root = tk.Tk()
+    app = VoiceAssistant(root)
+    root.mainloop()
